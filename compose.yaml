@@ -1,6 +1,6 @@
 services:
   db:
-    image: postgres:16
+    image: postgres:19
     environment:
       POSTGRES_DB: fleet_lab
       POSTGRES_USER: fleet
@@ -11,7 +11,7 @@ services:
       timeout: 3s
       retries: 20
     volumes:
-      - fleet_data:/var/lib/postgresql/data
+      - fleet_data_pg19:/var/lib/postgresql
   lab:
     build: .
     environment:
@@ -21,3 +21,4 @@ services:
         condition: service_healthy
 volumes:
   fleet_data:
+  fleet_data_pg19:
