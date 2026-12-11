@@ -1,6 +1,6 @@
 # Autonomous Vehicle Fleet Observability
 
-A Python and PostgreSQL portfolio project for tracking OTA releases and investigating faults in a simulated autonomous test fleet. Day 1 implements the local fault-processing transaction. It runs without an AWS account. Later stages can deliver the same events through AWS IoT Core and SQS.
+A Python and PostgreSQL portfolio project for tracking OTA releases and investigating faults in a simulated autonomous test fleet. Day 1 implements the local fault-processing transaction. It runs without an AWS account. Day 2 delivers the same events through SQS. A later stage adds AWS IoT Core.
 
 ## Day 1 lab: the five-minute incident
 
@@ -20,7 +20,7 @@ docker compose run --rm lab python -m pytest -q
 
 Run the four scenarios with `docker compose run --rm lab`. To stop the local database, run `docker compose down`. The named volume preserves your lab data. The synthetic events keep the same IDs on every run: a second replay accepts zero new events and returns the same incident.
 
-If you already run PostgreSQL 16, use a Python 3.12 virtual environment, install `requirements.txt`, and set `DATABASE_URL` to a dedicated local lab database. Run `python -m fleet_lab` and `python -m pytest -q`. The demo user needs table-creation privileges. Tests create and remove a fresh PostgreSQL schema per test.
+If you already run a local PostgreSQL instance, use a Python 3.12 virtual environment, install `requirements.txt`, and set `DATABASE_URL` to a dedicated local lab database. Run `python -m fleet_lab` and `python -m pytest -q`. The demo user needs table-creation privileges. Tests create and remove a fresh PostgreSQL schema per test.
 
 ## What to verify
 
@@ -51,3 +51,38 @@ One transaction in [store.py](fleet_lab/store.py) applies each delivery:
 ## Your first exercise
 
 Run the out-of-order scenario twice. Before the second run, predict which output field changes and which fields stay fixed. Then change the recovery interval in the simulator from 5 to 8 minutes **on your own branch** and rerun the tests. Predict the new duration, find the checks that catch the change, and explain why the ECU cursor stays the same. Use the isolated test schemas for modified payloads; the persistent demo intentionally rejects reuse of an event ID with changed content.
+
+## Day 2 lab: SQS redelivery after a database commit
+
+Use the Standard queue `av-fleet-dev-events` in Frankfurt. Remove your earlier three-field console test message after observing its receive count. The worker expects full fault events and leaves invalid messages unacknowledged.
+
+In the SQS console, send this **open** event once:
+
+```json
+{"event_id":"sqs-evt-042","vehicle_id":"AV-017","event_type":"fault.open","episode_id":"ep-7","occurred_at":"2026-12-09T09:00:00Z","seq":410}
+```
+
+On Windows, run from the project directory. The opt-in Compose file publishes the database only to Windows loopback. Keep that file in the command whenever you bring up the database for this exercise. These commands use the AWS credentials already available to your Windows terminal, for example an AWS CLI SSO profile signed in on Windows. The identity requires `sqs:ReceiveMessage` and `sqs:DeleteMessage` on this queue. For a named profile, set `AWS_PROFILE` in this PowerShell window.
+
+```powershell
+docker compose -f compose.yaml -f compose.sqs.yaml up -d --wait db
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+$env:DATABASE_URL = 'postgresql://fleet:local_demo_only@127.0.0.1:15432/fleet_lab'
+$queueUrl = 'PASTE_QUEUE_URL_HERE'
+.\.venv\Scripts\python.exe -m fleet_lab.sqs_worker --queue-url $queueUrl --leave-unacked
+```
+
+On a fresh SQS lab the first run shows `inserted: true`, `deleted_from_queue: false`, and one open incident. Wait for the queue's visibility timeout before running:
+
+```powershell
+.\.venv\Scripts\python.exe -m fleet_lab.sqs_worker --queue-url $queueUrl
+```
+
+Expect the same SQS message ID, a higher receive count, `inserted: false` and `deleted_from_queue: true`. The current receipt handle is used for deletion. Now send the recovery event below and run the same worker command again. The incident should be recovered in 300 seconds.
+
+```json
+{"event_id":"sqs-evt-043","vehicle_id":"AV-017","event_type":"fault.recovered","episode_id":"ep-7","occurred_at":"2026-12-09T09:05:00Z","seq":411}
+```
+
+The lab binds its consumer to a single synthetic device in a dedicated local tenant. It reuses the Day 1 transaction and asserts the boundary using real PostgreSQL and a simulated SQS response. Run `.\.venv\Scripts\python.exe -m pytest -q` with the same database URL.

@@ -102,3 +102,59 @@ def test_simultaneous_redelivery_from_independent_connections(lab):
     assert result["incident_count"] == 1
     assert result["incidents"][0]["duration_seconds"] == 300
     assert result["latest_event_id"] == RECOVERY.event_id
+
+
+def test_sqs_redelivery_after_commit_creates_one_incident(lab):
+    import json
+    from unittest.mock import Mock
+
+    from fleet_lab.sqs_worker import consume_once
+
+    queue_url = "https://sqs.example/queue"
+    device, reader = enroll(lab, "alpha-sqs", OPEN.vehicle_id)
+    sqs = Mock()
+    first_delivery = {
+        "MessageId": "sqs-message-1",
+        "ReceiptHandle": "first-handle",
+        "Attributes": {"ApproximateReceiveCount": "1"},
+        "Body": json.dumps(OPEN.payload()),
+    }
+    second_delivery = {
+        **first_delivery,
+        "ReceiptHandle": "second-handle",
+        "Attributes": {"ApproximateReceiveCount": "2"},
+    }
+    sqs.receive_message.side_effect = [
+        {"Messages": [first_delivery]}, {"Messages": [second_delivery]},
+    ]
+
+    first = consume_once(sqs, lab, queue_url, device, leave_unacked=True)
+    assert first["inserted"] and not first["deleted_from_queue"]
+    sqs.delete_message.assert_not_called()
+
+    schema = lab.execute("SELECT current_schema()").fetchone()[0]
+    with psycopg.connect(os.environ["DATABASE_URL"], autocommit=True) as independent:
+        independent.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
+        assert snapshot(independent, reader, OPEN.vehicle_id, OPEN.ecu_id)["incident_count"] == 1
+        second = consume_once(sqs, independent, queue_url, device)
+
+    assert first["message_id"] == second["message_id"]
+    assert second["receive_count"] == "2"
+    assert not second["inserted"] and second["deleted_from_queue"]
+    sqs.delete_message.assert_called_once_with(QueueUrl=queue_url, ReceiptHandle="second-handle")
+    assert lab.execute("SELECT COUNT(*) FROM incident").fetchone()[0] == 1
+    assert lab.execute("SELECT COUNT(*) FROM outbox").fetchone()[0] == 1
+
+
+def test_sqs_invalid_message_is_left_on_queue(lab):
+    from unittest.mock import Mock
+
+    from fleet_lab.sqs_worker import consume_once
+
+    sqs = Mock()
+    sqs.receive_message.return_value = {"Messages": [{"Body": '{"event_id":"evt-042"}'}]}
+    device, _ = enroll(lab, "alpha-sqs", OPEN.vehicle_id)
+    with pytest.raises(ValueError, match="vehicle_id"):
+        consume_once(sqs, lab, "https://sqs.example/queue", device)
+    sqs.delete_message.assert_not_called()
+    assert lab.execute("SELECT COUNT(*) FROM event_inbox").fetchone()[0] == 0
